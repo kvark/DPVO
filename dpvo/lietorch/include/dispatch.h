@@ -3,6 +3,10 @@
 
 #include <torch/extension.h>
 
+// Helper to extract ScalarType from either modern or deprecated type API.
+inline at::ScalarType cyclomatic_scalar_type_helper(at::ScalarType st) { return st; }
+inline at::ScalarType cyclomatic_scalar_type_helper(const at::DeprecatedTypeProperties& t) { return t.scalarType(); }
+
 #include "so3.h"
 #include "rxso3.h"
 #include "se3.h"
@@ -36,7 +40,7 @@
   [&] {                                                                              \
     const auto& the_type = TYPE;                                                     \
     /* don't use TYPE again in case it is an expensive or side-effect op */          \
-    at::ScalarType _st = ::detail::scalar_type(the_type);                            \
+    at::ScalarType _st = cyclomatic_scalar_type_helper(the_type);                            \
     switch (_st) {                                                                   \
       PRIVATE_CASE_TYPE(GROUP_INDEX, at::ScalarType::Double, double, __VA_ARGS__)    \
       PRIVATE_CASE_TYPE(GROUP_INDEX, at::ScalarType::Float, float, __VA_ARGS__)      \
