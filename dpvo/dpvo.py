@@ -55,7 +55,7 @@ class DPVO:
             self.kwargs = kwargs = {"device": "cuda", "dtype": torch.float}
 
         ### frame memory size ###
-        self.pmem = self.mem = 36 # 32 was too small given default settings
+        self.pmem = self.mem = 36 # original default
         if self.cfg.LOOP_CLOSURE:
             self.last_global_ba = -1000 # keep track of time since last global opt
             self.pmem = self.cfg.MAX_EDGE_AGE # patch memory
@@ -237,6 +237,17 @@ class DPVO:
         self.pg.net = self.pg.net[:,~m]
         assert self.pg.ii.numel() == self.pg.weight.shape[1]
 
+    def _detach_current_fmaps(self):
+        """Detach stored feature maps and force free autograd graph."""
+        idx = self.n % self.pmem
+        self.imap_[idx] = self.imap_[idx].detach()
+        self.gmap_[idx] = self.gmap_[idx].detach()
+        midx = self.n % self.mem
+        self.fmap1_[:, midx] = self.fmap1_[:, midx].detach()
+        self.fmap2_[:, midx] = self.fmap2_[:, midx].detach()
+        # Force free GPU memory from detached autograd graphs
+        torch.cuda.empty_cache()
+
     def motion_probe(self):
         """ kinda hacky way to ensure enough motion for initialization """
         kk = torch.arange(self.m-self.M, self.m, device="cuda")
@@ -246,7 +257,7 @@ class DPVO:
         net = torch.zeros(1, len(ii), self.DIM, **self.kwargs)
         coords = self.reproject(indicies=(ii, jj, kk))
 
-        with autocast(enabled=self.cfg.MIXED_PRECISION):
+        with torch.enable_grad(), autocast(enabled=self.cfg.MIXED_PRECISION):
             corr = self.corr(coords, indicies=(kk, jj))
             ctx = self.imap[:,kk % (self.M * self.pmem)]
             net, (delta, weight, _) = \
@@ -329,7 +340,7 @@ class DPVO:
         with Timer("other", enabled=self.enable_timing):
             coords = self.reproject()
 
-            with autocast(enabled=True):
+            with torch.no_grad(), autocast(enabled=True):
                 corr = self.corr(coords)
                 ctx = self.imap[:, self.pg.kk % (self.M * self.pmem)]
                 self.pg.net, (delta, weight, _) = \
@@ -388,11 +399,13 @@ class DPVO:
 
         image = 2 * (image[None,None] / 255.0) - 0.5
         
+        # Run patchify WITH gradients so motion_probe can compute deltas.
+        # The grad graph is freed after motion_probe by detaching fmaps.
         with autocast(enabled=self.cfg.MIXED_PRECISION):
             fmap, gmap, imap, patches, _, clr = \
                 self.network.patchify(image,
-                    patches_per_image=self.cfg.PATCHES_PER_FRAME, 
-                    centroid_sel_strat=self.cfg.CENTROID_SEL_STRAT, 
+                    patches_per_image=self.cfg.PATCHES_PER_FRAME,
+                    centroid_sel_strat=self.cfg.CENTROID_SEL_STRAT,
                     return_color=True)
 
         ### update state attributes ###
@@ -437,11 +450,16 @@ class DPVO:
         self.fmap1_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 1, 1)
         self.fmap2_[:, self.n % self.mem] = F.avg_pool2d(fmap[0], 4, 4)
 
-        self.counter += 1        
+        self.counter += 1
         if self.n > 0 and not self.is_initialized:
             if self.motion_probe() < 2.0:
                 self.pg.delta[self.counter - 1] = (self.counter - 2, Id[0])
+                # Free autograd graph from patchify
+                self._detach_current_fmaps()
                 return
+
+        # Free autograd graph from patchify before committing keyframe
+        self._detach_current_fmaps()
 
         self.n += 1
         self.m += self.M
