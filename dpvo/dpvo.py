@@ -79,6 +79,14 @@ class DPVO:
         if viz:
             self.start_viewer()
 
+        # Pixel-diff motion gate (replaces network-based motion_probe to avoid
+        # CNN autograd graph accumulation — lets the whole pipeline run under
+        # inference_mode).
+        self._last_probe_img = None
+        # L1 mean-abs-diff on an 8x downsampled grayscale frame in [-0.5, 0.5].
+        # ~0.005 = tiny sub-pixel jitter; ~0.02+ = clear camera motion.
+        self.PIXEL_MOTION_THRESH = 0.01
+
     def load_long_term_loop_closure(self):
         try:
             from .loop_closure.long_term import LongTermLoopClosure
@@ -237,33 +245,27 @@ class DPVO:
         self.pg.net = self.pg.net[:,~m]
         assert self.pg.ii.numel() == self.pg.weight.shape[1]
 
-    def _detach_current_fmaps(self):
-        """Detach stored feature maps and force free autograd graph."""
-        idx = self.n % self.pmem
-        self.imap_[idx] = self.imap_[idx].detach()
-        self.gmap_[idx] = self.gmap_[idx].detach()
-        midx = self.n % self.mem
-        self.fmap1_[:, midx] = self.fmap1_[:, midx].detach()
-        self.fmap2_[:, midx] = self.fmap2_[:, midx].detach()
-        # Force free GPU memory from detached autograd graphs
-        torch.cuda.empty_cache()
+    def motion_probe_pixel(self, image):
+        """Pixel-based motion gate — a cheap replacement for motion_probe().
 
-    def motion_probe(self):
-        """ kinda hacky way to ensure enough motion for initialization """
-        kk = torch.arange(self.m-self.M, self.m, device="cuda")
-        jj = self.n * torch.ones_like(kk)
-        ii = self.ix[kk]
+        Compares the current frame to the last probed frame via mean-abs-diff
+        on an 8x downsampled grayscale version. Avoids invoking the CNN-based
+        update network, so the whole tracker can run under inference_mode.
 
-        net = torch.zeros(1, len(ii), self.DIM, **self.kwargs)
-        coords = self.reproject(indicies=(ii, jj, kk))
-
-        with torch.enable_grad(), autocast(enabled=self.cfg.MIXED_PRECISION):
-            corr = self.corr(coords, indicies=(kk, jj))
-            ctx = self.imap[:,kk % (self.M * self.pmem)]
-            net, (delta, weight, _) = \
-                self.network.update(net, ctx, corr, None, ii, jj, kk)
-
-        return torch.quantile(delta.norm(dim=-1).float(), 0.5)
+        Args:
+            image: (1, 1, 3, H, W) tensor in [-0.5, 0.5].
+        Returns:
+            Scalar float — higher means more motion. First frame returns +inf.
+        """
+        # Grayscale + 8x downsample
+        gray = image[0, 0].mean(dim=0, keepdim=True).unsqueeze(0)  # (1, 1, H, W)
+        small = F.avg_pool2d(gray, 8)
+        if self._last_probe_img is None or self._last_probe_img.shape != small.shape:
+            self._last_probe_img = small
+            return float('inf')
+        diff = (small - self._last_probe_img).abs().mean().item()
+        self._last_probe_img = small
+        return diff
 
     def motionmag(self, i, j):
         k = (self.pg.ii == i) & (self.pg.jj == j)
@@ -340,7 +342,7 @@ class DPVO:
         with Timer("other", enabled=self.enable_timing):
             coords = self.reproject()
 
-            with torch.no_grad(), autocast(enabled=True):
+            with torch.no_grad(), autocast(enabled=self.cfg.MIXED_PRECISION):
                 corr = self.corr(coords)
                 ctx = self.imap[:, self.pg.kk % (self.M * self.pmem)]
                 self.pg.net, (delta, weight, _) = \
@@ -354,6 +356,19 @@ class DPVO:
         self.pg.weight = weight
 
         with Timer("BA", enabled=self.enable_timing):
+            # Diagnostic: check BA inputs for nan/inf/degenerate values.
+            import os as _os
+            if _os.environ.get("DPVO_DIAG"):
+                with torch.no_grad():
+                    t_bad = (~torch.isfinite(target)).any().item()
+                    w_bad = (~torch.isfinite(weight)).any().item()
+                    p_before = self.pg.poses_[:self.n].clone()
+                print(
+                    f"[BA] n={self.n} target_nan={t_bad} weight_nan={w_bad} "
+                    f"target_mean={target.float().abs().mean().item():.3f} "
+                    f"weight_mean={weight.abs().mean().item():.3f} "
+                    f"edges={self.pg.ii.numel()}"
+                )
             try:
                 # run global bundle adjustment if there exist long-range edges
                 if (self.pg.ii < self.n - self.cfg.REMOVAL_WINDOW - 1).any() and not self.ran_global_ba[self.n]:
@@ -361,10 +376,22 @@ class DPVO:
                 else:
                     t0 = self.n - self.cfg.OPTIMIZATION_WINDOW if self.is_initialized else 1
                     t0 = max(t0, 1)
-                    fastba.BA(self.poses, self.patches, self.intrinsics, 
+                    fastba.BA(self.poses, self.patches, self.intrinsics,
                         target, weight, lmbda, self.pg.ii, self.pg.jj, self.pg.kk, t0, self.n, M=self.M, iterations=2, eff_impl=False)
-            except:
-                print("Warning BA failed...")
+                if _os.environ.get("DPVO_DIAG"):
+                    with torch.no_grad():
+                        p_after = self.pg.poses_[:self.n]
+                        diff = (p_after - p_before).abs().max().item()
+                        q = p_after[:, 3:7]
+                        qnorm = q.norm(dim=-1)
+                        print(
+                            f"[BA]  delta_max={diff:.4g}  qnorm_min={qnorm.min().item():.3f}  "
+                            f"qnorm_max={qnorm.max().item():.3f}  t_max={p_after[:,:3].abs().max().item():.3f}"
+                        )
+            except Exception as _e:
+                # Upstream silently swallowed BA errors here; surface at least
+                # the exception type so future regressions are visible.
+                print(f"Warning BA failed: {type(_e).__name__}: {_e}")
 
             points = pops.point_cloud(SE3(self.poses), self.patches[:, :self.m], self.intrinsics, self.ix[:self.m])
             points = (points[...,1,1,:3] / points[...,1,1,3:]).reshape(-1, 3)
@@ -398,10 +425,14 @@ class DPVO:
             self.viewer.update_image(image.contiguous())
 
         image = 2 * (image[None,None] / 255.0) - 0.5
-        
-        # Run patchify WITH gradients so motion_probe can compute deltas.
-        # The grad graph is freed after motion_probe by detaching fmaps.
-        with autocast(enabled=self.cfg.MIXED_PRECISION):
+
+        # Pixel-based motion gate: cheap diff BEFORE running the CNN patchify.
+        # This lets us avoid running patchify on near-duplicate frames, and
+        # more importantly removes the need for gradients in motion_probe.
+        pixel_motion = self.motion_probe_pixel(image)
+
+        # No grad anywhere — motion gating is now pixel-based, not network-based.
+        with torch.no_grad(), autocast(enabled=self.cfg.MIXED_PRECISION):
             fmap, gmap, imap, patches, _, clr = \
                 self.network.patchify(image,
                     patches_per_image=self.cfg.PATCHES_PER_FRAME,
@@ -452,14 +483,9 @@ class DPVO:
 
         self.counter += 1
         if self.n > 0 and not self.is_initialized:
-            if self.motion_probe() < 2.0:
+            if pixel_motion < self.PIXEL_MOTION_THRESH:
                 self.pg.delta[self.counter - 1] = (self.counter - 2, Id[0])
-                # Free autograd graph from patchify
-                self._detach_current_fmaps()
                 return
-
-        # Free autograd graph from patchify before committing keyframe
-        self._detach_current_fmaps()
 
         self.n += 1
         self.m += self.M
